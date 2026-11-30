@@ -1,4 +1,4 @@
-# ===== Bappi Crypto Scanner - Bybit (No Binance Block) - BUY + SELL =====
+# ===== Crypto Scanner - FINAL v9.2 - Binance US (Replit USA Fix) - BUY + SELL =====
 import os, sys, subprocess
 def _bash(c):
     print(f"$ {c}"); subprocess.run(c, shell=True)
@@ -15,26 +15,27 @@ import plotly.graph_objects as go
 import streamlit as st, ccxt
 
 st.set_page_config(page_title="Crypto Scanner - Final", page_icon="📈", layout="wide")
-st.title("📈 Crypto Scanner - Final v9.1")
-st.caption("Bybit Live (No Block) · BUY + SELL · Semi-Auto · Ultra Pure + All Coins")
+st.title("📈 Crypto Scanner - Final v9.2")
+st.caption("Binance US Live (Replit USA-তে চলে) · BUY + SELL · Semi-Auto")
 
-mode = st.sidebar.selectbox("Mode", ["📝 Paper - Fake Money Test", "🔴 Real - Bybit Live"], index=0)
+mode = st.sidebar.selectbox("Mode", ["📝 Paper - Fake Money Test", "🔴 Real - Binance US Live"], index=0)
 api_key=""; api_secret=""
 if mode.startswith("🔴"):
-    api_key = st.sidebar.text_input("Bybit API Key", type="password")
-    api_secret = st.sidebar.text_input("Bybit Secret", type="password")
+    api_key = st.sidebar.text_input("Binance US API Key", type="password")
+    api_secret = st.sidebar.text_input("Binance US Secret", type="password")
     testnet = st.sidebar.checkbox("Use Testnet", value=True)
 else:
     testnet=True
 
 @st.cache_resource
 def get_ex(_mode, _key, _sec, _test):
-    # Bybit - Replit USA থেকে Block করে না, Binance-এর মতো 451 / 404 আসে না
+    # FIX: Replit Server USA-তে। Binance.com + Bybit USA-তে Block।
+    # Binance US হলো USA-এর জন্য, তাই Replit থেকে Block হবে না।
     if _mode.startswith("🔴") and _key:
-        ex = ccxt.bybit({"apiKey": _key, "secret": _sec, "enableRateLimit": True, "options": {"defaultType": "spot"}})
+        ex = ccxt.binanceus({"apiKey": _key, "secret": _sec, "enableRateLimit": True, "options": {"defaultType": "spot"}})
         if _test: ex.set_sandbox_mode(True)
         return ex
-    return ccxt.bybit({"enableRateLimit": True, "options": {"defaultType": "spot"}})
+    return ccxt.binanceus({"enableRateLimit": True, "options": {"defaultType": "spot"}})
 ex = get_ex(mode, api_key, api_secret, testnet)
 
 for k, v in {
@@ -63,9 +64,9 @@ def health_check():
         t0=time.time()
         btc=ex.fetch_ticker("BTC/USDT")
         dt=time.time()-t0
-        return True, f"✅ Bybit Connected - BTC ${float(btc['last']):,.2f} - {dt:.1f}s - এবার আর Block হবে না", float(btc['last'])
+        return True, f"✅ Binance US Connected - BTC ${float(btc['last']):,.2f} - {dt:.1f}s", float(btc['last'])
     except Exception as e:
-        return False, f"❌ Connection Failed: {str(e)[:150]}", 0
+        return False, f"❌ Connection Failed: {str(e)[:180]}", 0
 
 is_ok, health_msg, btc_price = health_check()
 if is_ok: st.success(health_msg)
@@ -241,7 +242,7 @@ with c5: dir_filter=st.selectbox("Direction", ["ALL - BUY + SELL", "🟢 BUY Onl
 news_block=st.checkbox("🚨 News Day (FOMC/CPI) - Block", value=False)
 show_all=st.checkbox("👁️ Show All", value=True)
 show_debug=st.checkbox("🔍 Debug দেখাও", value=False)
-st.info(f"💰 Capital {capital} · Risk {risk_pct}% = {capital*(risk_pct/100):.2f} USDT / Trade · Bybit Data - Binance Block নেই")
+st.info(f"💰 Capital {capital} · Risk {risk_pct}% = {capital*(risk_pct/100):.2f} USDT / Trade · Binance US Data")
 
 if st.button("🔎 SCAN BUY + SELL - FINAL", type="primary", use_container_width=True):
     if not is_ok: st.error("❌ Connection নেই - উপরে Health Check দেখো।")
@@ -333,4 +334,4 @@ else:
 if st.session_state.trade_log:
     st.subheader("📓 Trade Journal - Today")
     st.dataframe(pd.DataFrame(st.session_state.trade_log), use_container_width=True, hide_index=True)
-st.caption("⚠️ Final v9.1 - Bybit Data | BUY+SELL | Semi-Auto | 1% Risk Only | Candle Close দেখে Trade করো")
+st.caption("⚠️ Final v9.2 - Binance US | BUY+SELL | Semi-Auto | 1% Risk Only")
