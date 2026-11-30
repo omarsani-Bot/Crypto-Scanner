@@ -1,42 +1,39 @@
-# ===== ULTIMATE FIXED v2 - Import Fix সহ =====
+# ===== Crypto Scanner - Clean Pro Version =====
 import os, sys, subprocess
 def _bash(c):
-    print(f"$ {c}")
-    subprocess.run(c, shell=True)
+    print(f"$ {c}"); subprocess.run(c, shell=True)
 if os.environ.get("STREAMLIT_RUN") != "1":
-    _bash(f"{sys.executable} -m pip install -q streamlit pandas plotly ccxt numpy websocket-client")
+    _bash(f"{sys.executable} -m pip install -q streamlit pandas plotly ccxt numpy")
     os.environ["STREAMLIT_RUN"] = "1"
     _bash(f"{sys.executable} -m streamlit run app.py --server.port 5000 --server.address 0.0.0.0")
     sys.exit(0)
 
-import time, json, threading
+import time
 from datetime import datetime, timezone
 import numpy as np, pandas as pd
 import plotly.graph_objects as go
 import streamlit as st, ccxt
 
-try:
-    import websocket
-    HAS_WS = True
-except Exception:
-    HAS_WS = False
-    websocket = None
-
-st.set_page_config(page_title="ULTIMATE SMC Scanner", page_icon="📈", layout="wide")
-st.title("📈 KuCoin Spot · PA + SMC · MTF · Backtest · Auto Scan · SL/TP · WebSocket Live")
-st.caption("Premium/Discount · Mitigation · BOS/CHoCH · OB · FVG · Liquidity Sweep · Volume Filter · Candle Pattern")
+st.set_page_config(page_title="ক্রিপ্টো স্ক্যানার", page_icon="📈", layout="wide")
+st.title("📈 ক্রিপ্টো স্ক্যানার")
+st.caption("SMC + Price Action · Premium/Discount · Mitigation · MTF")
 
 @st.cache_resource
 def get_ex():
     return ccxt.kucoin({"enableRateLimit": True, "options": {"defaultType": "spot"}})
 ex = get_ex()
-MIN_SCORE = 70
-MIN_VOL = 1.30
-FEE = 0.10
-SLIPPAGE = 0.05
-ENTRY_TFS = ["5m","15m","1h","4h","1d"]
-for k, v in [("signals",[]),("rejected",[]),("backtest_res",None),("live_prices",{}),("live_log",[]),("worker_on",False),("last_scan","Never"),("positions",[])]:
-    if k not in st.session_state: st.session_state[k]=v
+
+if "signals" not in st.session_state: st.session_state.signals=[]
+if "last_scan" not in st.session_state: st.session_state.last_scan="এখনো Scan হয়নি"
+
+# --- Grade System - Real Trader Style ---
+def grade_from_score(score_100):
+    s = score_100 / 10  # 0-10
+    if s >= 9: return "A+", "Strong", "🟢"
+    if s >= 8: return "A", "Very Good", "🟢"
+    if s >= 6: return "B", "Good", "🟡"
+    if s >= 4: return "C", "Weak", "🟠"
+    return "D", "Avoid", "🔴"
 
 @st.cache_data(ttl=25, show_spinner=False)
 def fetch_df(sym, tf, limit=300):
@@ -49,7 +46,7 @@ def fetch_df(sym, tf, limit=300):
     except Exception: return None
 
 @st.cache_data(ttl=60, show_spinner=False)
-def top100():
+def top_coins(n=100):
     try:
         tks = ex.fetch_tickers(); rows=[]
         for s,t in tks.items():
@@ -57,9 +54,9 @@ def top100():
                 if any(x in s for x in ["UP/USDT","DOWN/USDT","BULL","BEAR","USDC","TUSD","DAI","FDUSD"]): continue
                 rows.append((s, float(t["quoteVolume"])))
         rows.sort(key=lambda x: x[1], reverse=True)
-        return [r[0] for r in rows[:100]]
+        return [r[0] for r in rows[:n]]
     except Exception:
-        return ["BTC/USDT","ETH/USDT","SOL/USDT","XRP/USDT","DOGE/USDT","ADA/USDT","AVAX/USDT","LINK/USDT","DOT/USDT","NEAR/USDT"]
+        return ["BTC/USDT","ETH/USDT","SOL/USDT","XRP/USDT","DOGE/USDT","ADA/USDT","AVAX/USDT","LINK/USDT","DOT/USDT","NEAR/USDT","LTC/USDT","ATOM/USDT","APT/USDT","ARB/USDT","OP/USDT","INJ/USDT","SUI/USDT","TAO/USDT","PEPE/USDT","SHIB/USDT"]
 
 def add_ind(df):
     d=df.copy()
@@ -82,251 +79,118 @@ def htf_bias(df):
     if r["close"]>r["ema50"]: return "MILD BULL",5
     return "MILD BEAR",-5
 
-def detect_pa_smc(df):
-    d=add_ind(df)
-    if len(d)<100: return None
-    row=d.iloc[-2]; prev=d.iloc[-3]
-    if pd.isna(row["atr"]) or pd.isna(row["vol_sma"]) or pd.isna(row["rsi"]): return None
-    look=d.iloc[-52:-2]
-    dh, dl=float(look["high"].max()), float(look["low"].min()); eq=(dh+dl)/2
-    in_discount=float(row["close"])<=eq
-    pd_zone="Discount ✅" if in_discount else "Premium ❌"
-    fib_pos=(float(row["close"])-dl)/max(dh-dl,1e-12)
-    bos=float(row["close"])>float(d["high"].iloc[-22:-2].max())
-    choch=float(row["low"])>float(d["low"].iloc[-32:-12].min()) and bos
-    swept=float(row["low"])<float(look["low"].min()) and float(row["close"])>float(look["low"].min())
-    recent=d.iloc[-12:-2]
-    disp=recent[(recent["close"]>recent["open"]) & ((recent["close"]-recent["open"])>recent["atr"]*0.4)]
-    ob, fvg, mitigation=None, None, False
-    if not disp.empty:
-        z=disp.iloc[-1]; ob=(float(z["open"]), float(z["close"]))
-        mitigation=float(row["low"])<=float(z["close"]) and float(row["close"])>float(z["open"])
-        if len(d)>=5:
-            c1,c3=d.iloc[-5],d.iloc[-3]
-            if float(c3["low"])>float(c1["high"]): fvg=(float(c1["high"]), float(c3["low"]))
-    body=abs(float(row["close"])-float(row["open"])); rng=max(float(row["high"])-float(row["low"]),1e-12)
-    lw=min(float(row["open"]),float(row["close"]))-float(row["low"]); uw=float(row["high"])-max(float(row["open"]),float(row["close"]))
-    engulf=float(prev["close"])<float(prev["open"]) and float(row["close"])>float(row["open"]) and float(row["open"])<=float(prev["close"]) and float(row["close"])>=float(prev["open"])
-    hammer=lw>=2*max(body,1e-12) and uw<=rng*0.25 and float(row["close"])>float(row["open"])
-    pattern="Bullish Engulfing" if engulf else "Hammer" if hammer else "Pin Bar" if lw>=rng*0.6 else "None"
-    vol_ratio=float(row["volume"]/row["vol_sma"]) if row["vol_sma"]>0 else 0
-    return {"d":d,"row":row,"dh":dh,"dl":dl,"eq":eq,"in_discount":in_discount,"pd_zone":pd_zone,"fib_pos":fib_pos,"bos":bos,"choch":choch,"swept":swept,"ob":ob,"fvg":fvg,"mitigation":mitigation,"pattern":pattern,"vol_ratio":vol_ratio,"vol_ok":vol_ratio>=MIN_VOL,"vol_spike":vol_ratio>=2.0}
-
-def analyze(sym, entry_tf, capital, risk_pct):
+def analyze(sym, entry_tf):
     try:
-        try:
-            t=ex.fetch_ticker(sym); bid,ask=t.get("bid"),t.get("ask")
-            spread=(ask-bid)/bid*100 if bid and ask and bid>0 else 0
-            if spread>0.25: return None, f"Spread {spread:.2f}% বেশি"
-        except Exception: spread=0
         dfs={tf: fetch_df(sym, tf, 300) for tf in ["5m","15m","1h","4h","1d"]}
         df_e=dfs.get(entry_tf)
-        if df_e is None or len(df_e)<100: return None, "Data কম"
-        smc=detect_pa_smc(df_e)
-        if not smc: return None, "Setup নেই"
+        if df_e is None or len(df_e)<100:
+            return {"symbol":sym,"score100":0,"score10":0.0,"grade":"D","label":"Avoid","emoji":"🔴","entry":0,"sl":0,"tp1":0,"tp2":0,"rsi":0,"vol":0,"pattern":"No Data","structure":"-","pd":"-","htf":"-","reasons":["Data নেই"],"df":df_e}
+        d=add_ind(df_e); row=d.iloc[-2]; prev=d.iloc[-3]
+        look=d.iloc[-52:-2]
+        dh, dl=float(look["high"].max()), float(look["low"].min()); eq=(dh+dl)/2
+        in_discount=float(row["close"])<=eq
+        pd_zone="Discount" if in_discount else "Premium"
+        fib=(float(row["close"])-dl)/max(dh-dl,1e-12)
+        bos=float(row["close"])>float(d["high"].iloc[-22:-2].max())
+        choch=float(row["low"])>float(d["low"].iloc[-32:-12].min()) and bos
+        swept=float(row["low"])<float(look["low"].min()) and float(row["close"])>float(look["low"].min())
+        recent=d.iloc[-12:-2]
+        disp=recent[(recent["close"]>recent["open"]) & ((recent["close"]-recent["open"])>recent["atr"]*0.4)]
+        ob, fvg, mitigation=None, None, False
+        if not disp.empty:
+            z=disp.iloc[-1]; ob=(float(z["open"]), float(z["close"]))
+            mitigation=float(row["low"])<=float(z["close"]) and float(row["close"])>float(z["open"])
+            if len(d)>=5:
+                c1,c3=d.iloc[-5],d.iloc[-3]
+                if float(c3["low"])>float(c1["high"]): fvg=(float(c1["high"]), float(c3["low"]))
+        body=abs(float(row["close"])-float(row["open"])); rng=max(float(row["high"])-float(row["low"]),1e-12)
+        lw=min(float(row["open"]),float(row["close"]))-float(row["low"]); uw=float(row["high"])-max(float(row["open"]),float(row["close"]))
+        engulf=float(prev["close"])<float(prev["open"]) and float(row["close"])>float(row["open"]) and float(row["open"])<=float(prev["close"]) and float(row["close"])>=float(prev["open"])
+        hammer=lw>=2*max(body,1e-12) and uw<=rng*0.25 and float(row["close"])>float(row["open"])
+        pattern="Engulfing" if engulf else "Hammer" if hammer else "Pin Bar" if lw>=rng*0.6 else "None"
+        vol=float(row["volume"]/row["vol_sma"]) if not pd.isna(row["vol_sma"]) and row["vol_sma"]>0 else 0
         b1d,s1d=htf_bias(dfs["1d"]); b4h,s4h=htf_bias(dfs["4h"]); b1h,s1h=htf_bias(dfs["1h"])
         htf=s1d+s4h+s1h
-        if b1d=="BEARISH" and sym!="BTC/USDT": return None, "1D Bearish - Block"
-        row=smc["row"]
-        checks={"BOS":smc["bos"],"CHoCH":smc["choch"],"Discount Zone":smc["in_discount"],"Premium/Discount <50%":smc["fib_pos"]<=0.50,"Liquidity Sweep":smc["swept"],"OB Mitigation":smc["mitigation"],"FVG":smc["fvg"] is not None,"Volume Filter":smc["vol_ok"],"Volume Spike":smc["vol_spike"],"Candle Pattern":smc["pattern"]!="None","EMA Trend":float(row["close"])>float(row["ema20"]),"RSI 35-68":35<=float(row["rsi"])<=68,"Above EMA200":float(row["close"])>float(row["ema200"]),"HTF Confluence":htf>=20}
-        weights={"BOS":15,"CHoCH":10,"Discount Zone":10,"Premium/Discount <50%":5,"Liquidity Sweep":8,"OB Mitigation":12,"FVG":7,"Volume Filter":10,"Volume Spike":3,"Candle Pattern":5,"EMA Trend":5,"RSI 35-68":5,"Above EMA200":5,"HTF Confluence":8}
-        score=sum(weights[k] for k,v in checks.items() if v)+max(0,htf//2)
-        score=min(100,score)
-        if score<MIN_SCORE: return None, f"Score {score} < {MIN_SCORE}"
-        entry_raw=float(row["close"]); atr=float(row["atr"])
-        entry=entry_raw*(1+SLIPPAGE/100); sl=entry-1.5*atr; tp1=entry+2*atr; tp2=entry+3*atr
-        rr=(tp2-entry)/(entry-sl); net_rr=rr-(FEE*2/100)/((entry-sl)/entry)
-        if net_rr<2.0: return None, f"Net R:R {net_rr:.2f} < 2.0"
-        risk_usdt=capital*(risk_pct/100); qty=risk_usdt/max(entry-sl,1e-12); cost=qty*entry
-        if cost>capital*0.95: qty=(capital*0.95)/entry; cost=qty*entry
-        return {"symbol":sym,"tf":entry_tf,"entry":entry,"sl":sl,"tp1":tp1,"tp2":tp2,"atr":atr,"score":int(score),"rsi":float(row["rsi"]),"vol_ratio":round(smc["vol_ratio"],2),"spread":round(float(spread),3),"pattern":smc["pattern"],"structure":"BOS" if smc["bos"] else "CHoCH" if smc["choch"] else "No Break","pd":smc["pd_zone"],"fib_pos":round(smc["fib_pos"],2),"sweep":smc["swept"],"mitigation":smc["mitigation"],"ob":smc["ob"],"fvg":smc["fvg"],"eq":smc["eq"],"dh":smc["dh"],"dl":smc["dl"],"htf":f"1D:{b1d} / 4h:{b4h} / 1h:{b1h}","rr":round(net_rr,2),"qty":qty,"cost":cost,"loss_if_sl":(entry-sl)*qty,"profit_if_tp2":(tp2-entry)*qty,"fee":cost*(FEE/100)*2,"reasons":[k for k,v in checks.items() if v],"df":df_e}, "OK"
-    except Exception as e: return None, str(e)[:120]
-
-def backtest(sym, entry_tf, limit=1000):
-    try:
-        dfs={tf: fetch_df(sym, tf, limit) for tf in ["5m","15m","1h","4h","1d"]}
-        df_e=dfs.get(entry_tf)
-        if df_e is None or len(df_e)<120: return None, "Backtest Data কম"
-        cash=10000.0; pos=None; trades=[]; wins=0
-        d=add_ind(df_e).reset_index(drop=True)
-        htf_cache={}
-        for tf in ["1h","4h","1d"]:
-            if dfs[tf] is not None: htf_cache[tf]=add_ind(dfs[tf]).sort_values("ts")
-        for i in range(80, len(d)-1):
-            row=d.iloc[i]; nxt=d.iloc[i+1]
-            if pd.isna(row["atr"]) or pd.isna(row["vol_sma"]): continue
-            if pos:
-                if nxt["low"]<=pos["sl"]:
-                    pnl=(pos["sl"]-pos["entry"])*pos["qty"]; cash+=pos["cost"]+pnl
-                    trades.append({**pos,"exit":pos["sl"],"pnl":pnl,"reason":"SL"}); wins+=(pnl>0); pos=None
-                elif nxt["high"]>=pos["tp"]:
-                    pnl=(pos["tp"]-pos["entry"])*pos["qty"]; cash+=pos["cost"]+pnl
-                    trades.append({**pos,"exit":pos["tp"],"pnl":pnl,"reason":"TP"}); wins+=(pnl>0); pos=None
-                continue
-            aligned=[]
-            for tf, h in htf_cache.items():
-                closed=h[h["ts"]<=row["ts"]]
-                if closed.empty: continue
-                hr=closed.iloc[-1]
-                if pd.isna(hr["ema50"]): continue
-                aligned.append(hr["close"]>hr["ema20"] and hr["ema20"]>hr["ema50"])
-            if not aligned or not all(aligned): continue
-            look=d.iloc[max(0,i-50):i]; mid=(look["high"].max()+look["low"].min())/2
-            in_discount=row["close"]<=mid; bos=row["close"]>float(d["high"].iloc[max(0,i-20):i].max()); vol_ok=row["volume"]>row["vol_sma"]*1.2
-            if sum([bos,in_discount,vol_ok,row["close"]>row["ema20"], True])<4: continue
-            entry=float(nxt["open"]); sl=entry-1.5*float(row["atr"]); tp=entry+3*float(row["atr"])
-            qty=(cash*0.01)/max(entry-sl,1e-12); qty=min(qty, cash/entry)
-            if qty<=0: continue
-            cost=entry*qty; cash-=cost
-            pos={"entry":entry,"qty":qty,"cost":cost,"sl":sl,"tp":tp,"open_ts":str(nxt["ts"])}
-        if pos:
-            last=float(d.iloc[-1]["close"]); pnl=(last-pos["entry"])*pos["qty"]; cash+=pos["cost"]+pnl
-            trades.append({**pos,"exit":last,"pnl":pnl,"reason":"END"}); wins+=(pnl>0)
-        gp=sum(t["pnl"] for t in trades if t["pnl"]>0); gl=abs(sum(t["pnl"] for t in trades if t["pnl"]<0))
-        return {"sym":sym,"tf":entry_tf,"trades":len(trades),"win_rate":(wins/len(trades)*100 if trades else 0),"profit_factor":(gp/gl if gl>0 else 999),"net":cash-10000,"final":cash,"trade_list":trades}, "OK"
-    except Exception as e: return None, str(e)[:120]
-
-def ws_worker(symbols):
-    if not HAS_WS:
-        while True:
-            for s in symbols:
-                try:
-                    price=float(ex.fetch_ticker(s)["last"])
-                    st.session_state.live_prices[s]=price
-                    st.session_state.live_log.append(f"{s} = {price} [REST] @ {datetime.now(timezone.utc).strftime('%H:%M:%S')}")
-                    st.session_state.live_log=st.session_state.live_log[-50:]
-                except Exception: pass
-            time.sleep(3)
-        return
-    try:
-        import urllib.request
-        req=urllib.request.Request("https://api.kucoin.com/api/v1/bullet-public", headers={"User-Agent":"Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as r: bullet=json.loads(r.read())["data"]
-        token=bullet["token"]; inst=bullet["instanceServers"][0]; url=f"{inst['endpoint']}?token={token}"
-        def on_msg(ws, msg):
-            try:
-                m=json.loads(msg)
-                if m.get("type")=="message":
-                    data=m.get("data",{}); topic=m.get("topic","")
-                    sym=topic.split(":")[-1].replace("-","/")
-                    price=float(data.get("price",0)) if data.get("price") else 0
-                    if price>0:
-                        st.session_state.live_prices[sym]=price
-                        st.session_state.live_log.append(f"{sym} = {price} [WS] @ {datetime.now(timezone.utc).strftime('%H:%M:%S')}")
-                        st.session_state.live_log=st.session_state.live_log[-50:]
-            except Exception: pass
-        def on_open(ws):
-            for s in symbols:
-                ks=s.replace("/","-")
-                ws.send(json.dumps({"id":str(int(time.time()*1000)),"type":"subscribe","topic":f"/market/ticker:{ks}","privateChannel":False,"response":True}))
-        ws=websocket.WebSocketApp(url, on_message=on_msg, on_open=on_open)
-        ws.run_forever(ping_interval=20)
+        checks={"BOS":bos,"CHoCH":choch,"Discount":in_discount,"Sweep":swept,"Mitigation":mitigation,"FVG":fvg is not None,"Volume":vol>=1.0,"Pattern":pattern!="None","EMA Trend":float(row["close"])>float(row["ema20"]),"RSI":35<=float(row["rsi"])<=68,"EMA200":float(row["close"])>float(row["ema200"]),"HTF":htf>=20}
+        weights={"BOS":15,"CHoCH":10,"Discount":10,"Sweep":8,"Mitigation":12,"FVG":7,"Volume":10,"Pattern":5,"EMA Trend":5,"RSI":5,"EMA200":5,"HTF":8}
+        score100=min(100,int(sum(weights[k] for k,v in checks.items() if v)+max(0,htf//2)))
+        score10=round(score100/10,1)
+        g, lab, em = grade_from_score(score100)
+        entry=float(row["close"]); atr=float(row["atr"]) if not pd.isna(row["atr"]) else entry*0.01
+        sl=entry-1.5*atr; tp1=entry+2*atr; tp2=entry+3*atr
+        return {"symbol":sym,"score100":score100,"score10":score10,"grade":g,"label":lab,"emoji":em,"entry":entry,"sl":sl,"tp1":tp1,"tp2":tp2,"rsi":float(row["rsi"]) if not pd.isna(row["rsi"]) else 0,"vol":round(vol,2),"pattern":pattern,"structure":"BOS" if bos else "CHoCH" if choch else "No Break","pd":pd_zone,"fib":round(fib,2),"sweep":swept,"mitigation":mitigation,"ob":ob,"fvg":fvg,"eq":eq,"dh":dh,"dl":dl,"htf":f"1D:{b1d} / 4h:{b4h} / 1h:{b1h}","reasons":[k for k,v in checks.items() if v],"df":df_e}
     except Exception as e:
-        st.session_state.live_log.append(f"WS Error: {e}")
+        return {"symbol":sym,"score100":0,"score10":0.0,"grade":"D","label":"Avoid","emoji":"🔴","entry":0,"sl":0,"tp1":0,"tp2":0,"rsi":0,"vol":0,"pattern":"Error","structure":"-","pd":"-","htf":"-","reasons":[str(e)[:50]],"df":None}
 
-tab1, tab2, tab3 = st.tabs(["🔎 Live Scanner + Auto Scan", "📊 MTF Backtesting", "📡 Live WebSocket + SL/TP Tracker"])
-with tab1:
-    c1,c2,c3,c4 = st.columns([1,1,1,1])
-    with c1: entry_tf=st.selectbox("Entry TF", ENTRY_TFS, index=1)
-    with c2: coin_count=st.select_slider("কয়টি Coin?", options=[5,10,20,50,100], value=20)
-    with c3: capital=st.number_input("Capital USDT", min_value=10, value=1000, step=100)
-    with c4: risk_pct=st.slider("Risk % / Trade", 0.5, 2.0, 1.0, step=0.5)
-    col_a, col_b = st.columns([3,1])
-    with col_a: scan_now=st.button("🔎 SCAN NOW", type="primary", use_container_width=True)
-    with col_b:
-        auto_scan=st.toggle("🤖 Auto Scan", value=st.session_state.worker_on)
-        st.session_state.worker_on=auto_scan
-    st.caption(f"Last Scan: {st.session_state.last_scan} · Min Score: {MIN_SCORE} · WebSocket: {'✅' if HAS_WS else 'REST Fallback'}")
-    def do_scan():
-        syms=top100()[:int(coin_count)]; found=[]; rej=[]
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        bar=st.progress(0); status=st.empty()
-        with ThreadPoolExecutor(max_workers=10) as pool:
-            futs={pool.submit(analyze, s, entry_tf, float(capital), float(risk_pct)): s for s in syms}
-            done=0
-            for fut in as_completed(futs):
-                sym=futs[fut]; done+=1; bar.progress(done/len(syms)); status.text(f"Scanning {done}/{len(syms)} - {sym}...")
-                try:
-                    sig, reason=fut.result()
-                    if sig: found.append(sig)
-                    else: rej.append({"Coin":sym,"কারণ":reason})
-                except Exception as e: rej.append({"Coin":sym,"কারণ":str(e)[:80]})
-        status.empty(); bar.empty()
-        st.session_state.signals=found; st.session_state.rejected=rej
-        st.session_state.last_scan=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        for s in found:
-            if not any(p["symbol"]==s["symbol"] for p in st.session_state.positions):
-                st.session_state.positions.append({"symbol":s["symbol"],"entry":s["entry"],"sl":s["sl"],"tp1":s["tp1"],"tp2":s["tp2"],"score":s["score"],"tf":s["tf"],"qty":s["qty"]})
-        return found
-    if scan_now:
-        f=do_scan()
-        if f: st.success(f"✅ {len(f)} Signal!")
-        else: st.warning("⚠️ PRO Filter-এ এখন কোনো Signal নেই")
-    st.subheader(f"🔥 Live BUY Signals ({len(st.session_state.signals)})")
-    sigs=sorted(st.session_state.signals, key=lambda x: x["score"], reverse=True)
-    if not sigs: st.info("Scan করো।")
-    else:
-        for sig in sigs:
-            with st.expander(f"{sig['symbol']} · {sig['tf']} · {sig['structure']} · {sig['pd']} · Score {sig['score']} · R:R {sig['rr']}", expanded=True):
-                m1,m2,m3,m4,m5=st.columns(5)
-                m1.metric("Entry", f"{sig['entry']:.6g}"); m2.metric("SL", f"{sig['sl']:.6g}"); m3.metric("TP1", f"{sig['tp1']:.6g}"); m4.metric("TP2", f"{sig['tp2']:.6g}"); m5.metric("Vol / RSI", f"{sig['vol_ratio']}x / {sig['rsi']:.0f}")
-                st.info(f"💰 Qty: {sig['qty']:.4f} · Cost: {sig['cost']:.2f} · SL Loss: -{sig['loss_if_sl']:.2f} · TP2 Profit: +{sig['profit_if_tp2']:.2f}")
-                st.write(f"**HTF:** {sig['htf']} · **Pattern:** {sig['pattern']} · **Sweep:** {'✅' if sig['sweep'] else '❌'} · **Mitigation:** {'✅' if sig['mitigation'] else '❌'} · **Fib:** {sig['fib_pos']}")
-                st.write(f"**Range:** {sig['dl']:.6g}-{sig['dh']:.6g} · **EQ:** {sig['eq']:.6g} · **OB:** {sig['ob']} · **FVG:** {sig['fvg']}")
-                st.write(f"**Confirmations:** {', '.join(sig['reasons'])}")
-                df=sig.get("df")
-                if df is not None and not df.empty:
-                    fig=go.Figure([go.Candlestick(x=df["ts"], open=df["open"], high=df["high"], low=df["low"], close=df["close"], name=sig["symbol"])])
-                    for y,lbl in [(sig["entry"],"Entry"),(sig["sl"],"SL"),(sig["tp1"],"TP1"),(sig["tp2"],"TP2")]:
-                        fig.add_hline(y=y, line_dash="dash", annotation_text=lbl)
-                    if sig.get("ob"): fig.add_hrect(y0=sig["ob"][0], y1=sig["ob"][1], opacity=0.18, annotation_text="Bull OB", line_width=0)
-                    if sig.get("fvg"): fig.add_hrect(y0=sig["fvg"][0], y1=sig["fvg"][1], opacity=0.18, annotation_text="Bull FVG", line_width=0)
-                    fig.add_hline(y=sig["eq"], line_dash="dot", annotation_text="EQ 50%")
-                    fig.update_layout(height=400, xaxis_rangeslider_visible=False, margin=dict(l=0,r=0,t=10,b=0))
-                    st.plotly_chart(fig, use_container_width=True)
-    if st.session_state.get("rejected"):
-        with st.expander(f"Filtered ({len(st.session_state.rejected)})"): st.dataframe(pd.DataFrame(st.session_state.rejected), use_container_width=True, hide_index=True)
-with tab2:
-    st.subheader("📊 MTF Backtesting")
-    bc1, bc2, bc3 = st.columns(3)
-    with bc1: bt_sym=st.selectbox("Coin", ["BTC/USDT","ETH/USDT","SOL/USDT","XRP/USDT","DOGE/USDT"], index=0)
-    with bc2: bt_tf=st.selectbox("Backtest TF", ENTRY_TFS, index=1)
-    with bc3: bt_limit=st.select_slider("কয়টা Candle?", options=[500,1000], value=1000)
-    if st.button("▶️ Run Backtest", use_container_width=True):
-        with st.spinner("Backtesting..."):
-            res, msg=backtest(bt_sym, bt_tf, bt_limit)
-            st.session_state.backtest_res=res
-            if not res: st.error(msg)
-    res=st.session_state.backtest_res
-    if res:
-        m1,m2,m3,m4,m5=st.columns(5)
-        m1.metric("Trades", res["trades"]); m2.metric("Win Rate", f"{res['win_rate']:.1f}%"); m3.metric("Profit Factor", f"{res['profit_factor']:.2f}"); m4.metric("Net PnL", f"{res['net']:.2f}"); m5.metric("Final Cash", f"{res['final']:.2f}")
-        if res["trade_list"]: st.dataframe(pd.DataFrame(res["trade_list"]), use_container_width=True)
-with tab3:
-    st.subheader("📡 Live WebSocket + SL/TP Tracker")
-    ws_syms=st.multiselect("Live Coin", top100()[:20], default=["BTC/USDT","ETH/USDT"] if top100() else [])
-    if st.button("▶️ Start Live Stream"):
-        if ws_syms:
-            t=threading.Thread(target=ws_worker, args=(ws_syms,), daemon=True); t.start()
-            st.success("Live Started")
-    if st.button("🔄 Refresh"): st.rerun()
-    if st.session_state.live_prices:
-        st.dataframe(pd.DataFrame([{"Coin":k,"Live Price":v} for k,v in st.session_state.live_prices.items()]), use_container_width=True, hide_index=True)
-    if st.session_state.live_log: st.text("\n".join(st.session_state.live_log[-20:]))
+# ---------- UI - শুধু যা দরকার ----------
+c1, c2 = st.columns([1,1])
+with c1:
+    entry_tf = st.selectbox("Timeframe", ["5m","15m","1h","4h","1d"], index=1)
+with c2:
+    coin_count = st.select_slider("কয়টি Coin?", options=[10,20,50,100], value=20)
+
+if st.button("🔎 SCAN", type="primary", use_container_width=True):
+    syms = top_coins(100)[:int(coin_count)]
+    found=[]
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    bar=st.progress(0); status=st.empty()
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        futs={pool.submit(analyze, s, entry_tf): s for s in syms}
+        done=0
+        for fut in as_completed(futs):
+            sym=futs[fut]; done+=1; bar.progress(done/len(syms)); status.text(f"Scanning {done}/{len(syms)} - {sym}")
+            try: found.append(fut.result())
+            except Exception: pass
+    status.empty(); bar.empty()
+    found=sorted(found, key=lambda x: x["score100"], reverse=True)
+    st.session_state.signals=found
+    st.session_state.last_scan=datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+
+st.caption(f"Last Scan: {st.session_state.last_scan} · TF: {entry_tf}")
+
+# ---------- 20 Coin Scan List - Ranking ----------
+sigs = st.session_state.signals
+if not sigs:
+    st.info("SCAN চাপো। ২০ কয়েনের র‍্যাংকিং লিস্ট আসবে।")
+else:
+    # Rank Table - Real Trader Style
+    st.subheader(f"🏆 Top {len(sigs)} - Ranking")
+    table = pd.DataFrame([{
+        "Rank": f"#{i+1}",
+        "Coin": s["symbol"].replace("/USDT",""),
+        "Score": f"{s['score10']}/10",
+        "Grade": s["grade"],
+        "Rating": s["label"],
+        "Structure": s["structure"],
+        "P/D": s["pd"],
+        "RSI": f"{s['rsi']:.0f}",
+        "Vol": f"{s['vol']}x",
+        "Entry": f"{s['entry']:.6g}",
+        "SL": f"{s['sl']:.6g}",
+        "TP": f"{s['tp2']:.6g}",
+    } for i,s in enumerate(sigs)])
+    st.dataframe(table, use_container_width=True, hide_index=True)
+
     st.divider()
-    st.subheader("🎯 SL/TP Tracker")
-    if not st.session_state.positions: st.caption("এখনো Position নেই।")
-    else:
-        for p in list(st.session_state.positions):
-            live=st.session_state.live_prices.get(p["symbol"], None)
-            if live is None:
-                try: live=float(ex.fetch_ticker(p["symbol"])["last"])
-                except Exception: live=p["entry"]
-            pnl_pct=(live-p["entry"])/p["entry"]*100
-            status="🟢 RUNNING"
-            if live<=p["sl"]: status="🔴 SL HIT"
-            elif live>=p["tp2"]: status="🟢 TP2 HIT"
-            elif live>=p["tp1"]: status="🟡 TP1 HIT"
-            c1,c2,c3,c4,c5=st.columns(5)
-            c1.write(f"**{p['symbol']}**"); c2.write(f"Entry {p['entry']:.6g}"); c3.write(f"Live {live:.6g} ({pnl_pct:+.2f}%)"); c4.write(f"SL {p['sl']:.6g} / TP {p['tp2']:.6g}"); c5.write(status)
-        if st.button("🗑️ Clear"): st.session_state.positions=[]; st.rerun()
+    st.subheader("📋 Detail - Coin-এ ক্লিক করো")
+    for i, s in enumerate(sigs):
+        with st.expander(f"#{i+1} {s['symbol'].replace('/USDT','')}  ·  {s['score10']}/10  ·  {s['grade']} {s['label']}  {s['emoji']}", expanded=(i==0)):
+            m1,m2,m3,m4 = st.columns(4)
+            m1.metric("Entry", f"{s['entry']:.6g}")
+            m2.metric("SL", f"{s['sl']:.6g}")
+            m3.metric("TP1", f"{s['tp1']:.6g}")
+            m4.metric("TP2", f"{s['tp2']:.6g}")
+            st.write(f"**HTF:** {s['htf']} · **Pattern:** {s['pattern']} · **Sweep:** {'✅' if s['sweep'] else '❌'} · **Mitigation:** {'✅' if s['mitigation'] else '❌'} · **Fib:** {s['fib']}")
+            st.write(f"**Confirmations:** {', '.join(s['reasons']) if s['reasons'] else 'নেই'}")
+            df=s.get("df")
+            if df is not None and not df.empty and s["entry"]>0:
+                fig=go.Figure([go.Candlestick(x=df["ts"], open=df["open"], high=df["high"], low=df["low"], close=df["close"], name=s["symbol"])])
+                for y,lbl in [(s["entry"],"Entry"),(s["sl"],"SL"),(s["tp1"],"TP1"),(s["tp2"],"TP2")]:
+                    fig.add_hline(y=y, line_dash="dash", annotation_text=lbl)
+                if s.get("ob"): fig.add_hrect(y0=s["ob"][0], y1=s["ob"][1], opacity=0.18, annotation_text="OB", line_width=0)
+                if s.get("fvg"): fig.add_hrect(y0=s["fvg"][0], y1=s["fvg"][1], opacity=0.18, annotation_text="FVG", line_width=0)
+                fig.add_hline(y=s["eq"], line_dash="dot", annotation_text="EQ 50%")
+                fig.update_layout(height=320, xaxis_rangeslider_visible=False, margin=dict(l=0,r=0,t=10,b=0))
+                st.plotly_chart(fig, use_container_width=True)
+            if s["score10"] < 6:
+                st.warning("⚠️ B-এর নিচে - এখন Trade নিও না, Watchlist-এ রাখো।")
