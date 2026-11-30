@@ -1,413 +1,536 @@
-# app.py
-# Run: streamlit run app.py
-# Dependency: pip install streamlit ccxt pandas numpy
+### `app.py`
 
-from __future__ import annotations
-
+```python
+import asyncio
+import json
+import logging
+import os
+import sqlite3
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Optional
 
 import ccxt
 import numpy as np
 import pandas as pd
-import streamlit as st
+import requests
+import websockets
 
 
-# ---------------------------- App configuration ----------------------------
+# ----------------------------- Configuration -----------------------------
 
-st.set_page_config(
-    page_title="Live PA + SMC Scanner",
-    page_icon="📊",
-    layout="wide",
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(message)s",
 )
+log = logging.getLogger("kucoin-paper")
 
-EXCHANGE_ID = "kucoin"
-TIMEFRAME = "15m"
-CANDLE_LIMIT = 220
-MAX_COINS = 100
-WORKERS = 8
-QUOTE = "/USDT"
+DB_PATH = os.getenv("DB_PATH", "paper_trading.db")
+SYMBOLS = [s.strip() for s in os.getenv(
+    "SYMBOLS", "BTC/USDT,ETH/USDT"
+).split(",") if s.strip()]
 
-# Conservative, fixed defaults. These are intentionally not exposed as UI settings.
-MIN_QUOTE_VOLUME_USDT = 100_000
-MIN_SCORE = 5
+TIMEFRAMES = ["5m", "15m", "1h", "4h", "1d"]
+ENTRY_TF = os.getenv("ENTRY_TIMEFRAME", "15m")
+SCAN_SECONDS = int(os.getenv("SCAN_SECONDS", "60"))
+MIN_CONFIRMATIONS = int(os.getenv("MIN_CONFIRMATIONS", "4"))
+PAPER_START_USDT = float(os.getenv("PAPER_START_USDT", "10000"))
+RISK_PER_TRADE = float(os.getenv("RISK_PER_TRADE", "0.01"))
 
+if ENTRY_TF not in TIMEFRAMES:
+    raise ValueError(f"ENTRY_TIMEFRAME must be one of {TIMEFRAMES}")
 
-# ---------------------------- Exchange helpers -----------------------------
-
-@st.cache_resource
-def get_exchange() -> ccxt.Exchange:
-    exchange_class = getattr(ccxt, EXCHANGE_ID)
-    exchange = exchange_class({
-        "enableRateLimit": True,
-        "timeout": 20_000,
-        "options": {"defaultType": "spot"},
-    })
-    exchange.load_markets()
-    return exchange
+exchange = ccxt.kucoin({
+    "apiKey": os.getenv("KUCOIN_API_KEY", ""),
+    "secret": os.getenv("KUCOIN_API_SECRET", ""),
+    "password": os.getenv("KUCOIN_API_PASSPHRASE", ""),
+    "enableRateLimit": True,
+})
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_market_symbols() -> list[str]:
-    exchange = get_exchange()
-    symbols: list[str] = []
+# ----------------------------- Persistence ------------------------------
 
-    for symbol, market in exchange.markets.items():
-        if (
-            market.get("spot")
-            and market.get("active") is not False
-            and symbol.endswith(QUOTE)
-            and market.get("quote") == "USDT"
-            and market.get("base") != "USDT"
-        ):
-            symbols.append(symbol)
-
-    return sorted(set(symbols))
+def db():
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    return con
 
 
-def fetch_ohlcv(symbol: str) -> tuple[str, pd.DataFrame | None, str | None]:
-    """Fetch candles and discard the currently forming candle."""
+def init_db():
+    with db() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            timeframe TEXT NOT NULL,
+            status TEXT NOT NULL,
+            entry REAL NOT NULL,
+            quantity REAL NOT NULL,
+            stop_loss REAL NOT NULL,
+            take_profit REAL NOT NULL,
+            opened_at TEXT NOT NULL,
+            closed_at TEXT,
+            exit_price REAL,
+            pnl REAL DEFAULT 0,
+            reason TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            timeframe TEXT NOT NULL,
+            candle_time TEXT NOT NULL,
+            score INTEGER NOT NULL,
+            reasons TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(symbol, timeframe, candle_time)
+        );
+        """)
+
+        row = con.execute(
+            "SELECT value FROM state WHERE key='cash'"
+        ).fetchone()
+
+        if row is None:
+            con.execute(
+                "INSERT INTO state(key, value) VALUES('cash', ?)",
+                (str(PAPER_START_USDT),),
+            )
+
+
+def get_cash() -> float:
+    with db() as con:
+        row = con.execute(
+            "SELECT value FROM state WHERE key='cash'"
+        ).fetchone()
+        return float(row["value"])
+
+
+def set_cash(value: float):
+    with db() as con:
+        con.execute(
+            "INSERT INTO state(key, value) VALUES('cash', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(value),),
+        )
+
+
+def open_positions():
+    with db() as con:
+        return con.execute(
+            "SELECT * FROM trades WHERE status='OPEN'"
+        ).fetchall()
+
+
+# ------------------------------- Alerts ----------------------------------
+
+def telegram(message: str):
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        return
+
     try:
-        exchange = get_exchange()
-        rows = exchange.fetch_ohlcv(
-            symbol,
-            timeframe=TIMEFRAME,
-            limit=CANDLE_LIMIT,
-        )
-
-        if not rows or len(rows) < 80:
-            return symbol, None, "পর্যাপ্ত candle নেই"
-
-        df = pd.DataFrame(
-            rows,
-            columns=["timestamp", "open", "high", "low", "close", "volume"],
-        )
-
-        for col in ["open", "high", "low", "close", "volume"]:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-
-        df = df.dropna().reset_index(drop=True)
-
-        # Exchange-এর সর্বশেষ candle চলমান থাকতে পারে; কেবল বন্ধ candle বিশ্লেষণ।
-        if len(df) > 1:
-            df = df.iloc[:-1].reset_index(drop=True)
-
-        if len(df) < 60:
-            return symbol, None, "বন্ধ candle পর্যাপ্ত নেই"
-
-        return symbol, df, None
-
-    except Exception as exc:
-        return symbol, None, str(exc)
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": message},
+            timeout=10,
+        ).raise_for_status()
+    except requests.RequestException:
+        log.exception("Telegram alert failed")
 
 
-# ------------------------------- Analysis ----------------------------------
+# ---------------------------- Market data --------------------------------
 
-def calculate_atr(df: pd.DataFrame, period: int = 14) -> float:
-    previous_close = df["close"].shift(1)
+def fetch_ohlcv(symbol: str, timeframe: str, limit=300) -> pd.DataFrame:
+    rows = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    df = pd.DataFrame(
+        rows, columns=["timestamp", "open", "high", "low", "close", "volume"]
+    )
+    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+    return df.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
 
+
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    d = df.copy()
+
+    d["ema20"] = d["close"].ewm(span=20, adjust=False).mean()
+    d["ema50"] = d["close"].ewm(span=50, adjust=False).mean()
+
+    previous_close = d["close"].shift(1)
     true_range = pd.concat(
         [
-            df["high"] - df["low"],
-            (df["high"] - previous_close).abs(),
-            (df["low"] - previous_close).abs(),
+            d["high"] - d["low"],
+            (d["high"] - previous_close).abs(),
+            (d["low"] - previous_close).abs(),
         ],
         axis=1,
     ).max(axis=1)
 
-    value = true_range.rolling(period).mean().iloc[-1]
-    return float(value) if pd.notna(value) else 0.0
+    d["atr"] = true_range.rolling(14).mean()
+    d["volume_sma"] = d["volume"].rolling(20).mean()
+    return d
 
 
-def analyze_symbol(symbol: str, df: pd.DataFrame) -> dict[str, Any] | None:
-    """
-    Closed-candle analysis:
-    - Price action: bullish engulfing / hammer / breakout
-    - SMC-style structure: swing break, bullish order-block zone,
-      and discount-zone check
-    These are algorithmic heuristics, not institutional order-flow data.
-    """
-    if len(df) < 60:
-        return None
+# -------------------------- Strategy features ----------------------------
 
-    o = df["open"].to_numpy(dtype=float)
-    h = df["high"].to_numpy(dtype=float)
-    l = df["low"].to_numpy(dtype=float)
-    c = df["close"].to_numpy(dtype=float)
-    v = df["volume"].to_numpy(dtype=float)
+def candle_pattern(row, previous) -> Optional[str]:
+    body = abs(row.close - row.open)
+    candle_range = max(row.high - row.low, 1e-12)
+    lower_wick = min(row.open, row.close) - row.low
+    upper_wick = row.high - max(row.open, row.close)
 
-    last = len(df) - 1
-    close = float(c[last])
-    if close <= 0:
-        return None
-
-    atr = calculate_atr(df)
-    if atr <= 0:
-        return None
-
-    score = 0
-    reasons: list[str] = []
-
-    # ----- Price action: bullish engulfing -----
-    prev_bearish = c[last - 1] < o[last - 1]
-    curr_bullish = c[last] > o[last]
-    engulfing = (
-        prev_bearish
-        and curr_bullish
-        and o[last] <= c[last - 1]
-        and c[last] >= o[last - 1]
+    bullish_engulfing = (
+        previous.close < previous.open
+        and row.close > row.open
+        and row.open <= previous.close
+        and row.close >= previous.open
     )
-    if engulfing:
-        score += 2
-        reasons.append("Bullish engulfing")
 
-    # ----- Price action: hammer / rejection candle -----
-    candle_range = max(h[last] - l[last], 1e-12)
-    lower_wick = min(o[last], c[last]) - l[last]
-    upper_wick = h[last] - max(o[last], c[last])
     hammer = (
-        lower_wick >= candle_range * 0.50
+        lower_wick >= 2 * max(body, 1e-12)
         and upper_wick <= candle_range * 0.25
-        and c[last] > l[last] + candle_range * 0.60
+        and row.close > row.open
     )
+
+    if bullish_engulfing:
+        return "bullish_engulfing"
     if hammer:
-        score += 1
-        reasons.append("Bullish rejection")
+        return "hammer"
+    return None
 
-    # ----- Price action: local breakout with volume confirmation -----
-    prior_high = float(np.max(h[last - 20:last]))
-    volume_baseline = float(np.mean(v[last - 20:last]))
-    breakout = (
-        close > prior_high
-        and volume_baseline > 0
-        and v[last] >= volume_baseline * 1.20
-    )
-    if breakout:
-        score += 2
-        reasons.append("20-candle breakout + volume")
 
-    # ----- SMC-style swing structure -----
-    # Use earlier candles for swing levels; do not include the signal candle.
-    swing_high = float(np.max(h[last - 30:last - 3]))
-    swing_low = float(np.min(l[last - 30:last - 3]))
+def mtf_bullish(frames: dict) -> bool:
+    """Higher timeframes must be bullish; entry timeframe is checked separately."""
+    higher = ["1h", "4h", "1d"]
+    available = []
 
-    bullish_structure_break = close > swing_high
-    if bullish_structure_break:
-        score += 2
-        reasons.append("Bullish structure break")
+    for tf in higher:
+        frame = frames.get(tf)
+        if frame is None or len(frame) < 60:
+            continue
 
-    # ----- Simplified bullish order-block heuristic -----
-    # Find the most recent bearish candle before a bullish displacement.
-    order_block_low = None
-    order_block_high = None
-    search_start = max(2, last - 12)
+        row = add_indicators(frame).iloc[-2]  # last completed candle
+        available.append(row.close > row.ema20 and row.ema20 > row.ema50)
 
-    for i in range(last - 1, search_start - 1, -1):
-        bearish_candle = c[i] < o[i]
-        displacement = c[i + 1] > h[i] and (c[i + 1] - o[i + 1]) >= 0.5 * atr
-        if bearish_candle and displacement:
-            order_block_low = float(l[i])
-            order_block_high = float(max(o[i], c[i]))
-            break
+    return bool(available) and all(available)
 
-    in_or_near_order_block = (
-        order_block_low is not None
-        and order_block_high is not None
-        and close >= order_block_low
-        and close <= order_block_high + 0.25 * atr
-    )
-    if in_or_near_order_block:
-        score += 2
-        reasons.append("Bullish OB retest")
 
-    # ----- Premium/discount check -----
-    dealing_range = swing_high - swing_low
-    discount = (
-        dealing_range > 0
-        and close <= swing_low + dealing_range * 0.50
-    )
-    if discount:
-        score += 1
-        reasons.append("Discount zone")
-
-    # ----- Trend filter -----
-    ema20 = float(pd.Series(c).ewm(span=20, adjust=False).mean().iloc[-1])
-    ema50 = float(pd.Series(c).ewm(span=50, adjust=False).mean().iloc[-1])
-    bullish_trend = close > ema20 and ema20 > ema50
-    if bullish_trend:
-        score += 1
-        reasons.append("EMA trend aligned")
-
-    # Require actual price-action confirmation and SMC confirmation.
-    has_price_action = engulfing or hammer or breakout
-    has_smc = bullish_structure_break or in_or_near_order_block
-
-    if score < MIN_SCORE or not has_price_action or not has_smc:
+def build_buy_signal(frames: dict):
+    df = frames.get(ENTRY_TF)
+    if df is None or len(df) < 60:
         return None
 
-    # Avoid chasing an excessively extended entry.
-    if close > ema20 + 2.0 * atr:
+    d = add_indicators(df)
+    row = d.iloc[-2]       # avoid using the currently forming candle
+    previous = d.iloc[-3]
+
+    if pd.isna(row.atr) or pd.isna(row.volume_sma):
         return None
 
-    entry = close
-    stop = min(swing_low, entry - 1.5 * atr)
+    # Premium/discount proxy: lower half of recent 50-candle dealing range.
+    lookback = d.iloc[-52:-2]
+    dealing_high = float(lookback["high"].max())
+    dealing_low = float(lookback["low"].min())
+    midpoint = (dealing_high + dealing_low) / 2
+    in_discount = row.close <= midpoint
 
-    # Keep risk positive and avoid invalid targets.
-    if stop <= 0 or stop >= entry:
-        stop = entry - 1.5 * atr
+    # SMC proxies: recent structure break and a mitigated bullish displacement zone.
+    prior_high = float(d["high"].iloc[-22:-2].max())
+    structure_break = row.close > prior_high
 
-    risk = entry - stop
-    if risk <= 0:
+    # Simple bullish displacement candle; later candle revisits its range.
+    recent = d.iloc[-12:-2]
+    bullish_displacement = recent[
+        (recent["close"] > recent["open"])
+        & ((recent["close"] - recent["open"]) > recent["atr"] * 0.5)
+    ]
+    mitigation = False
+    if not bullish_displacement.empty:
+        zone = bullish_displacement.iloc[-1]
+        later = d.iloc[-2]
+        mitigation = later.low <= zone.close and later.close > zone.open
+
+    pattern = candle_pattern(row, previous)
+    volume_ok = row.volume > row.volume_sma
+    trend_ok = row.close > row.ema20
+    aligned = mtf_bullish(frames)
+
+    checks = {
+        "structure_break": structure_break,
+        "mitigation": mitigation,
+        "discount": in_discount,
+        "volume": volume_ok,
+        "candle_pattern": pattern is not None,
+        "mtf_alignment": aligned,
+        "ema_trend": trend_ok,
+    }
+
+    score = sum(bool(v) for v in checks.values())
+    if score < MIN_CONFIRMATIONS:
         return None
 
-    target_1 = entry + risk * 1.5
-    target_2 = entry + risk * 2.5
+    # Avoid chasing unusually extended prices.
+    if row.close > row.ema20 + 3 * row.atr:
+        return None
 
     return {
-        "symbol": symbol,
-        "signal": "BUY",
-        "timeframe": TIMEFRAME,
-        "price": entry,
-        "entry": entry,
-        "stop": stop,
-        "target_1": target_1,
-        "target_2": target_2,
+        "symbol": None,
+        "timeframe": ENTRY_TF,
+        "timestamp": row.timestamp.isoformat(),
+        "entry": float(row.close),
+        "atr": float(row.atr),
         "score": score,
-        "reasons": ", ".join(reasons),
-        "candle_time": pd.to_datetime(
-            int(df["timestamp"].iloc[-1]), unit="ms", utc=True
-        ).strftime("%Y-%m-%d %H:%M UTC"),
+        "reasons": [k for k, v in checks.items() if v],
+        "pattern": pattern,
     }
 
 
-# ----------------------------- Scan workflow -------------------------------
+# --------------------------- Paper trading -------------------------------
 
-def scan_market(number_to_scan: int) -> tuple[pd.DataFrame, list[str]]:
-    exchange = get_exchange()
-    all_symbols = get_market_symbols()
-
-    if not all_symbols:
-        raise RuntimeError("কোনো সক্রিয় USDT spot market পাওয়া যায়নি।")
-
-    # Rank by quote volume, then scan the requested number of liquid symbols.
-    tickers = exchange.fetch_tickers(all_symbols)
-    ranked: list[tuple[str, float]] = []
-
-    for symbol in all_symbols:
-        ticker = tickers.get(symbol, {})
-        quote_volume = ticker.get("quoteVolume")
-
-        try:
-            quote_volume = float(quote_volume or 0)
-        except (TypeError, ValueError):
-            quote_volume = 0.0
-
-        if quote_volume >= MIN_QUOTE_VOLUME_USDT:
-            ranked.append((symbol, quote_volume))
-
-    ranked.sort(key=lambda item: item[1], reverse=True)
-    selected = [symbol for symbol, _ in ranked[:number_to_scan]]
-
-    if not selected:
-        raise RuntimeError("নির্বাচিত বাজারে পর্যাপ্ত quote volume পাওয়া যায়নি।")
-
-    results: list[dict[str, Any]] = []
-    errors: list[str] = []
-
-    with ThreadPoolExecutor(max_workers=min(WORKERS, len(selected))) as pool:
-        futures = {
-            pool.submit(fetch_ohlcv, symbol): symbol
-            for symbol in selected
-        }
-
-        for future in as_completed(futures):
-            symbol = futures[future]
-            try:
-                fetched_symbol, candles, error = future.result()
-                if error:
-                    errors.append(f"{fetched_symbol}: {error}")
-                    continue
-
-                if candles is not None:
-                    result = analyze_symbol(fetched_symbol, candles)
-                    if result:
-                        results.append(result)
-
-            except Exception as exc:
-                errors.append(f"{symbol}: {exc}")
-
-    results.sort(key=lambda row: row["score"], reverse=True)
-    return pd.DataFrame(results), errors
+def already_open(symbol: str) -> bool:
+    with db() as con:
+        return con.execute(
+            "SELECT 1 FROM trades WHERE symbol=? AND status='OPEN'",
+            (symbol,),
+        ).fetchone() is not None
 
 
-# --------------------------------- UI ---------------------------------------
+def record_signal(symbol: str, signal: dict) -> bool:
+    """Returns False for a duplicate signal candle."""
+    with db() as con:
+        cursor = con.execute(
+            """INSERT OR IGNORE INTO signals
+               (symbol, timeframe, candle_time, score, reasons, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                symbol,
+                signal["timeframe"],
+                signal["timestamp"],
+                signal["score"],
+                json.dumps(signal["reasons"]),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        return cursor.rowcount == 1
 
-st.title("📊 Live Price Action + SMC Scanner")
-st.caption(
-    "KuCoin USDT spot · 15m বন্ধ candle · সর্বোচ্চ ১০০টি কয়েন · "
-    "শুধু সম্ভাব্য BUY setup"
-)
 
-coin_count = st.number_input(
-    "কয়টি কয়েন স্ক্যান করবেন?",
-    min_value=1,
-    max_value=MAX_COINS,
-    value=30,
-    step=1,
-)
+def open_paper_trade(symbol: str, signal: dict):
+    if already_open(symbol):
+        return
 
-if st.button("🔍 স্ক্যান শুরু করুন", type="primary", use_container_width=True):
-    try:
-        with st.spinner(f"{int(coin_count)}টি কয়েনের লাইভ ডেটা স্ক্যান হচ্ছে..."):
-            signals, errors = scan_market(int(coin_count))
+    entry = signal["entry"]
+    atr = signal["atr"]
 
-        st.caption(
-            f"স্ক্যান সম্পন্ন · {TIMEFRAME} timeframe · "
-            f"{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}"
+    stop_loss = entry - 1.5 * atr
+    take_profit = entry + 3.0 * atr
+    risk_amount = get_cash() * RISK_PER_TRADE
+    quantity = risk_amount / max(entry - stop_loss, 1e-12)
+
+    # Spot paper account cannot spend more cash than it has.
+    quantity = min(quantity, get_cash() / entry)
+    if quantity <= 0:
+        return
+
+    with db() as con:
+        con.execute(
+            """INSERT INTO trades
+               (symbol, timeframe, status, entry, quantity, stop_loss,
+                take_profit, opened_at)
+               VALUES (?, ?, 'OPEN', ?, ?, ?, ?, ?)""",
+            (
+                symbol, signal["timeframe"], entry, quantity,
+                stop_loss, take_profit, datetime.now(timezone.utc).isoformat(),
+            ),
         )
 
-        if signals.empty:
-            st.info(
-                "এই স্ক্যানে নিয়ম পূরণ করা BUY setup পাওয়া যায়নি। "
-                "এটি স্বাভাবিক—শুধু সিগন্যাল পাওয়ার জন্য শর্ত শিথিল করবেন না।"
-            )
-        else:
-            display = signals.copy()
-            for col in ["price", "entry", "stop", "target_1", "target_2"]:
-                display[col] = display[col].map(
-                    lambda value: f"{value:.8g}" if pd.notna(value) else ""
+    message = (
+        f"📈 PAPER BUY {symbol} ({signal['timeframe']})\n"
+        f"Entry: {entry:.6g}\nSL: {stop_loss:.6g}\n"
+        f"TP: {take_profit:.6g}\n"
+        f"Score: {signal['score']}\n"
+        f"Reasons: {', '.join(signal['reasons'])}"
+    )
+    log.info(message.replace("\n", " | "))
+    telegram(message)
+
+
+def close_paper_trade(position, exit_price: float, reason: str):
+    quantity = float(position["quantity"])
+    entry = float(position["entry"])
+    pnl = (exit_price - entry) * quantity
+
+    with db() as con:
+        con.execute(
+            """UPDATE trades
+               SET status='CLOSED', closed_at=?, exit_price=?, pnl=?, reason=?
+               WHERE id=? AND status='OPEN'""",
+            (
+                datetime.now(timezone.utc).isoformat(),
+                exit_price,
+                pnl,
+                reason,
+                position["id"],
+            ),
+        )
+
+    set_cash(get_cash() + pnl)
+
+    msg = (
+        f"🔔 PAPER EXIT {position['symbol']}\n"
+        f"Reason: {reason}\nExit: {exit_price:.6g}\n"
+        f"PnL: {pnl:.2f} USDT"
+    )
+    log.info(msg.replace("\n", " | "))
+    telegram(msg)
+
+
+def check_sl_tp():
+    for position in open_positions():
+        try:
+            ticker = exchange.fetch_ticker(position["symbol"])
+            price = float(ticker["last"])
+
+            if price <= float(position["stop_loss"]):
+                close_paper_trade(position, price, "stop_loss")
+            elif price >= float(position["take_profit"]):
+                close_paper_trade(position, price, "take_profit")
+        except Exception:
+            log.exception("SL/TP check failed for %s", position["symbol"])
+
+
+async def sl_tp_worker():
+    while True:
+        await asyncio.to_thread(check_sl_tp)
+        await asyncio.sleep(5)
+
+
+# ------------------------------ Auto scan --------------------------------
+
+async def scan_once():
+    for symbol in SYMBOLS:
+        try:
+            frames = {}
+            for timeframe in TIMEFRAMES:
+                frames[timeframe] = await asyncio.to_thread(
+                    fetch_ohlcv, symbol, timeframe
                 )
 
-            st.success(f"{len(signals)}টি সম্ভাব্য BUY setup পাওয়া গেছে।")
-            st.dataframe(
-                display,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "symbol": "কয়েন",
-                    "signal": "সিগন্যাল",
-                    "timeframe": "টাইমফ্রেম",
-                    "price": "সর্বশেষ বন্ধ দাম",
-                    "entry": "Entry",
-                    "stop": "Stop-loss",
-                    "target_1": "Target 1",
-                    "target_2": "Target 2",
-                    "score": "Score",
-                    "reasons": "কারণ",
-                    "candle_time": "সিগন্যাল candle",
-                },
-            )
+            signal = build_buy_signal(frames)
+            if signal:
+                signal["symbol"] = symbol
+                if record_signal(symbol, signal):
+                    await asyncio.to_thread(open_paper_trade, symbol, signal)
 
-        if errors:
-            with st.expander(f"ডেটা না পাওয়া কয়েন ({len(errors)})"):
-                st.write("\n".join(errors[:50]))
+        except Exception:
+            log.exception("Scan failed for %s", symbol)
 
-    except Exception as exc:
-        st.error(f"স্ক্যান ব্যর্থ হয়েছে: {exc}")
 
-st.warning(
-    "এটি অর্ডার কার্যকর করে না এবং লাভের নিশ্চয়তা দেয় না। "
-    "SMC zone ও setup এখানে OHLCV-ভিত্তিক heuristic; "
-    "অর্ডার দেওয়ার আগে নিজে যাচাই করুন।"
-)
+async def scanner_worker():
+    while True:
+        await scan_once()
+        await asyncio.sleep(SCAN_SECONDS)
+
+
+# -------------------------- KuCoin WebSocket -----------------------------
+
+async def websocket_worker():
+    """
+    KuCoin public WebSocket ticker stream.
+    Scanner/SLTP REST fallback remains active if WebSocket disconnects.
+    """
+    while True:
+        try:
+            bullet = await asyncio.to_thread(exchange.public_get_bullet_public)
+            data = bullet["data"]
+            server = data["instanceServers"][0]["endpoint"]
+            token = data["token"]
+
+            url = f"{server}?token={token}"
+            async with websockets.connect(
+                url, ping_interval=None, close_timeout=5
+            ) as ws:
+                ping_interval = int(data["instanceServers"][0]["pingInterval"]) / 1000
+
+                for symbol in SYMBOLS:
+                    kucoin_symbol = symbol.replace("/", "-")
+                    await ws.send(json.dumps({
+                        "id": str(int(time.time() * 1000)),
+                        "type": "subscribe",
+                        "topic": f"/market/ticker:{kucoin_symbol}",
+                        "privateChannel": False,
+                        "response": True,
+                    }))
+
+                async def heartbeat():
+                    while True:
+                        await asyncio.sleep(ping_interval * 0.7)
+                        await ws.send(json.dumps({
+                            "id": str(int(time.time() * 1000)),
+                            "type": "ping",
+                        }))
+
+                heartbeat_task = asyncio.create_task(heartbeat())
+                try:
+                    async for raw in ws:
+                        message = json.loads(raw)
+                        if message.get("type") == "message":
+                            data = message.get("data", {})
+                            log.debug(
+                                "WS %s last=%s",
+                                message.get("topic"),
+                                data.get("price"),
+                            )
+                finally:
+                    heartbeat_task.cancel()
+
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("WebSocket disconnected; retrying")
+            await asyncio.sleep(5)
+
+
+# ------------------------------ Backtest ---------------------------------
+
+def backtest_mtf(symbol: str, entry_tf: str = "15m", limit: int = 1000):
+    """
+    Basic long-only MTF backtest.
+    Uses completed higher-timeframe candles only; results are illustrative.
+    """
+    frames = {
+        tf: fetch_ohlcv(symbol, tf, limit=limit)
+        for tf in TIMEFRAMES
+    }
+
+    entry = add_indicators(frames[entry_tf])
+    higher = {}
+
+    for tf in ["1h", "4h", "1d"]:
+        h = add_indicators(frames[tf])
+        h = h.set_index("timestamp")
+        higher[tf] = h
+
+    cash = PAPER_START_USDT
+    equity = cash
+    position = None
+    trades = []
+
+    for i in range(60, len(entry) - 1):
+        row = entry.iloc[i]
+        previous = entry.iloc[i - 1]
+
+        if pd.isna(row.atr) or pd.isna(row.volume_sma):
+            continue
+
+        timestamp = row.timestamp
+        aligned = True
+
+        # As-of join behavior: only use higher timeframe candles closed by this time.
+        for tf in ["1h
