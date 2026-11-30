@@ -1,51 +1,42 @@
-# ===== Crypto Scanner - FINAL v9 - BUY + SELL - Semi-Auto - Last Version =====
-# Features: Binance Vision (451 Fix) | BUY+SELL | Semi-Auto | Debug | Health Check | Journal
+# ===== Bappi Crypto Scanner - Bybit (No Binance Block) - BUY + SELL =====
 import os, sys, subprocess
 def _bash(c):
     print(f"$ {c}"); subprocess.run(c, shell=True)
 if os.environ.get("STREAMLIT_RUN") != "1":
-    _bash(f"{sys.executable} -m pip install -q streamlit pandas plotly ccxt numpy websocket-client")
+    _bash(f"{sys.executable} -m pip install -q streamlit pandas plotly ccxt numpy")
     os.environ["STREAMLIT_RUN"] = "1"
     _bash(f"{sys.executable} -m streamlit run app.py --server.port 5000 --server.address 0.0.0.0")
     sys.exit(0)
 
-import time, json, threading
+import time
 from datetime import datetime, timezone, date
 import numpy as np, pandas as pd
 import plotly.graph_objects as go
 import streamlit as st, ccxt
 
 st.set_page_config(page_title="Crypto Scanner - Final", page_icon="📈", layout="wide")
-st.title("📈 Crypto Scanner - Final v9")
-st.caption("Binance Vision Live · BUY + SELL · Semi-Auto · Ultra Pure + All Coins")
+st.title("📈 Crypto Scanner - Final v9.1")
+st.caption("Bybit Live (No Block) · BUY + SELL · Semi-Auto · Ultra Pure + All Coins")
 
-# ---------- MODE ----------
-mode = st.sidebar.selectbox("Mode", ["📝 Paper - Fake Money Test", "🔴 Real - Binance Live"], index=0)
+mode = st.sidebar.selectbox("Mode", ["📝 Paper - Fake Money Test", "🔴 Real - Bybit Live"], index=0)
 api_key=""; api_secret=""
 if mode.startswith("🔴"):
-    api_key = st.sidebar.text_input("Binance API Key", type="password")
-    api_secret = st.sidebar.text_input("Binance Secret", type="password")
-    testnet = st.sidebar.checkbox("Use Testnet (আগে Test করো)", value=True)
-    st.sidebar.warning("⚠️ Real Spot-এ SELL / Short হয় না। Short করতে Futures লাগবে।")
+    api_key = st.sidebar.text_input("Bybit API Key", type="password")
+    api_secret = st.sidebar.text_input("Bybit Secret", type="password")
+    testnet = st.sidebar.checkbox("Use Testnet", value=True)
 else:
     testnet=True
-    st.sidebar.info("Paper Mode - Real টাকা কাটবে না।")
 
 @st.cache_resource
 def get_ex(_mode, _key, _sec, _test):
+    # Bybit - Replit USA থেকে Block করে না, Binance-এর মতো 451 / 404 আসে না
     if _mode.startswith("🔴") and _key:
-        ex = ccxt.binance({"apiKey": _key, "secret": _sec, "enableRateLimit": True, "options": {"defaultType": "spot"}})
+        ex = ccxt.bybit({"apiKey": _key, "secret": _sec, "enableRateLimit": True, "options": {"defaultType": "spot"}})
         if _test: ex.set_sandbox_mode(True)
         return ex
-    # Vision - USA Block Fix
-    return ccxt.binance({
-        "enableRateLimit": True,
-        "options": {"defaultType": "spot"},
-        "urls": {"api": {"public": "https://data-api.binance.vision"}}
-    })
+    return ccxt.bybit({"enableRateLimit": True, "options": {"defaultType": "spot"}})
 ex = get_ex(mode, api_key, api_secret, testnet)
 
-# ---------- SESSION STATE ----------
 for k, v in {
     "signals": [], "all_coins": [], "debug": [], "last_scan": "Not scanned",
     "daily_losses": 0, "daily_wins": 0, "daily_date": str(date.today()),
@@ -66,16 +57,15 @@ def grade(s100):
     if s>=6: return "C", "Watch", "🟠"
     return "D", "Avoid", "🔴"
 
-# ---------- HEALTH CHECK - Binance Connection ----------
 @st.cache_data(ttl=30, show_spinner=False)
 def health_check():
     try:
         t0=time.time()
         btc=ex.fetch_ticker("BTC/USDT")
         dt=time.time()-t0
-        return True, f"✅ Binance Vision Connected - BTC ${float(btc['last']):,.2f} - {dt:.1f}s", float(btc['last'])
+        return True, f"✅ Bybit Connected - BTC ${float(btc['last']):,.2f} - {dt:.1f}s - এবার আর Block হবে না", float(btc['last'])
     except Exception as e:
-        return False, f"❌ Binance Connection Failed: {str(e)[:120]} - Internet / Vision Check করো", 0
+        return False, f"❌ Connection Failed: {str(e)[:150]}", 0
 
 is_ok, health_msg, btc_price = health_check()
 if is_ok: st.success(health_msg)
@@ -129,7 +119,7 @@ def analyze_both(sym, tf, capital, risk_pct):
     try:
         dfs={t: fetch_df(sym, t, 300) for t in ["15m","1h","4h","1d"]}
         df_e=dfs.get(tf) if tf in dfs else fetch_df(sym, tf, 300)
-        if df_e is None or len(df_e)<100: return None, None, f"{sym}: No Data - Binance থেকে Data আসেনি"
+        if df_e is None or len(df_e)<100: return None, None, f"{sym}: No Data"
         d=add_ind(df_e); row=d.iloc[-2]; prev=d.iloc[-3]
         look=d.iloc[-52:-2]; dh, dl=float(look["high"].max()), float(look["low"].min()); eq=(dh+dl)/2
         price=float(row["close"]); fib=(price-dl)/max(dh-dl,1e-12)
@@ -167,7 +157,6 @@ def analyze_both(sym, tf, capital, risk_pct):
         funding=get_funding(sym); funding_ok=abs(funding)<0.0005
         rsi=float(row["rsi"]) if not pd.isna(row["rsi"]) else 50
         atr=float(row["atr"]) if not pd.isna(row["atr"]) else price*0.01
-        # BUY
         conds_buy={"BOS/CHoCH": bos_bull or choch_bull,"Discount": in_discount and fib<=0.50,"OB Retest": retest_bull,"FVG/Sweep": (fvg_bull is not None) or swept_low,"Volume 1.5x": vol>=1.5,"HTF 3/3 Bull": htf_bull,"Funding": funding_ok,"RSI 40-65": 40<=rsi<=65,"EMA200 Above": price>float(row["ema200"]),"Candle Bull": pattern_bull!="None"}
         passed_buy=sum(conds_buy.values()); missing_buy=[k for k,v in conds_buy.items() if not v]
         score_buy=min(100, 60+passed_buy*3+min(10,int(vol*2))) if passed_buy>=5 else int(passed_buy*7)
@@ -179,7 +168,6 @@ def analyze_both(sym, tf, capital, risk_pct):
             risk_usdt=capital*(risk_pct/100); qty=risk_usdt/max(price-sl,1e-12); cost=qty*price
             if cost>capital*0.95: qty=(capital*0.95)/price; cost=qty*price
             buy_res={"symbol":sym,"direction":"BUY","dir_emoji":"🟢","score100":score_buy,"score10":round(score_buy/10,1),"grade":g,"label":lab,"emoji":em,"entry":price,"sl":sl,"tp1":tp1,"tp2":tp2,"rsi":rsi,"vol":round(vol,2),"funding":funding,"pattern":pattern_bull,"structure":"BOS" if bos_bull else "CHoCH" if choch_bull else "No Break","pd":"Discount","fib":round(fib,2),"sweep":swept_low,"retest":retest_bull,"ob":ob_bull,"fvg":fvg_bull,"eq":eq,"htf":f"1D:{b1d} / 4h:{b4h} / 1h:{b1h}","reasons":[k for k,v in conds_buy.items() if v],"passed":passed_buy,"missing":missing_buy,"df":df_e,"qty":qty,"cost":cost,"risk_usdt":risk_usdt,"loss_if_sl":(price-sl)*qty,"profit_if_tp2":(tp2-price)*qty,"pure":is_pure_buy}
-        # SELL
         conds_sell={"BOS/CHoCH Bear": bos_bear or choch_bear,"Premium": in_premium and fib>=0.50,"OB Retest Bear": retest_bear,"FVG/Sweep Bear": (fvg_bear is not None) or swept_high,"Volume 1.5x": vol>=1.5,"HTF 3/3 Bear": htf_bear,"Funding": funding_ok,"RSI 35-60": 35<=rsi<=60,"EMA200 Below": price<float(row["ema200"]),"Candle Bear": pattern_bear!="None"}
         passed_sell=sum(conds_sell.values()); missing_sell=[k for k,v in conds_sell.items() if not v]
         score_sell=min(100, 60+passed_sell*3+min(10,int(vol*2))) if passed_sell>=5 else int(passed_sell*7)
@@ -207,16 +195,13 @@ def execute_trade(s):
         st.session_state.open_positions.append(pos); return pos, f"Paper {s['direction']} Done"
     else:
         if s["direction"]=="SELL":
-            return None, "⚠️ Real Spot-এ SELL / Short হয় না। Short করতে Futures লাগবে। Paper-এ Test করো।"
+            return None, "⚠️ Real Spot-এ SELL / Short হয় না। Paper-এ Test করো।"
         try:
             order=ex.create_market_buy_order(s["symbol"], s["qty"])
-            try: ex.create_order(s["symbol"], "OCO", "sell", s["qty"], s["tp1"], params={"stopPrice": s["sl"], "stopLimitPrice": s["sl"]*0.999})
-            except Exception as e: st.warning(f"Buy হয়েছে, SL/TP নিজে বসাও: {e}")
             pos={"symbol":s["symbol"],"direction":"BUY","entry":s["entry"],"qty":s["qty"],"sl":s["sl"],"tp1":s["tp1"],"tp2":s["tp2"],"cost":s["cost"],"time":datetime.now(timezone.utc).strftime("%H:%M"),"mode":"Real","tp1_done":False,"status":"OPEN","order_id": order.get("id")}
             st.session_state.open_positions.append(pos); return pos, f"Real BUY Done {order.get('id')}"
         except Exception as e: return None, f"Buy Failed: {e}"
 
-# ---------- DASHBOARD ----------
 btc_df=fetch_df("BTC/USDT","1d",300)
 btc_bias,_=htf_bias(btc_df) if btc_df is not None else ("UNKNOWN",0)
 h_now=datetime.now(timezone.utc).hour
@@ -224,7 +209,6 @@ session_name = "London/NY ✅" if 7<=h_now<17 else "Asian/Late NY - Signal ক�
 total_trades = st.session_state.daily_wins + st.session_state.daily_losses
 win_rate = (st.session_state.daily_wins/total_trades*100) if total_trades>0 else 0
 
-# Open Positions
 st.subheader("💼 Open Positions")
 if mode.startswith("📝"): st.metric("Paper Balance", f"{st.session_state.paper_balance:.2f} USDT (শুরু 1000)")
 if st.session_state.open_positions:
@@ -236,7 +220,6 @@ if st.session_state.open_positions:
                     try: live=float(ex.fetch_ticker(p["symbol"])["last"])
                     except Exception: live=p["entry"]
                     st.session_state.paper_balance += p["qty"]*live
-                    # PnL অনুযায়ী Win/Loss
                     if (p["direction"]=="BUY" and live>p["entry"]) or (p["direction"]=="SELL" and live<p["entry"]):
                         st.session_state.daily_wins+=1; st.session_state.trade_log.append({"Time": datetime.now(timezone.utc).strftime("%H:%M"), "Coin": p["symbol"], "Dir": p["direction"], "Result": "WIN", "Exit": "Manual"})
                     else:
@@ -249,25 +232,20 @@ if BLOCKED: st.error("🛑 DAILY 2 LOSS - আজ আর Trade না।")
 if st.button("🔄 Reset Daily"):
     st.session_state.daily_losses=0; st.session_state.daily_wins=0; st.session_state.trade_log=[]; st.rerun()
 
-# ---------- SETTINGS ----------
 c1,c2,c3,c4,c5=st.columns([1,1,1,1,1])
 with c1: entry_tf=st.selectbox("Timeframe", ["5m","15m","1h","4h","1d"], index=1)
 with c2: coin_count=st.select_slider("Coins", options=[10,20,50,100], value=20)
 with c3: capital=st.number_input("Capital USDT", min_value=10, value=1000, step=100)
 with c4: risk_pct=st.slider("Risk %", 0.5, 2.0, 1.0, step=0.5)
 with c5: dir_filter=st.selectbox("Direction", ["ALL - BUY + SELL", "🟢 BUY Only", "🔴 SELL Only"], index=0)
-news_block=st.checkbox("🚨 News Day (FOMC/CPI) - Signal Block করো", value=False)
-show_all=st.checkbox("👁️ Show All - Pure না হলেও সব দেখাও", value=True)
-show_debug=st.checkbox("🔍 Debug দেখাও - কেনো বাদ গেলো", value=False)
-auto_refresh=st.checkbox("🔄 Auto Refresh 60s (Live)", value=False)
-if auto_refresh: st.caption("Auto Refresh ON - 60s পর পর নিজে Refresh হবে।")
-st.info(f"💰 Capital {capital} · Risk {risk_pct}% = {capital*(risk_pct/100):.2f} USDT / Trade · BUY = Long, SELL = Short")
+news_block=st.checkbox("🚨 News Day (FOMC/CPI) - Block", value=False)
+show_all=st.checkbox("👁️ Show All", value=True)
+show_debug=st.checkbox("🔍 Debug দেখাও", value=False)
+st.info(f"💰 Capital {capital} · Risk {risk_pct}% = {capital*(risk_pct/100):.2f} USDT / Trade · Bybit Data - Binance Block নেই")
 
 if st.button("🔎 SCAN BUY + SELL - FINAL", type="primary", use_container_width=True):
-    if not is_ok:
-        st.error("❌ Binance Connection নেই - Scan হবে না। উপরে Health Check দেখো।")
-    elif news_block:
-        st.warning("🚨 News Day Block ON - Scan Block করা হয়েছে।")
+    if not is_ok: st.error("❌ Connection নেই - উপরে Health Check দেখো।")
+    elif news_block: st.warning("🚨 News Day Block ON")
     else:
         t_start=time.time()
         syms=top_coins(100)[:int(coin_count)]
@@ -299,20 +277,17 @@ if st.button("🔎 SCAN BUY + SELL - FINAL", type="primary", use_container_width
         buy_c=len([x for x in found if x["direction"]=="BUY"]); sell_c=len([x for x in found if x["direction"]=="SELL"])
         st.success(f"✅ Scan শেষ in {st.session_state.scan_time}s! Total {len(allr)} টা Signal। Pure BUY: {buy_c} টা, Pure SELL: {sell_c} টা")
 
-st.caption(f"Last Scan: {st.session_state.last_scan} · Scan Time: {st.session_state.scan_time}s · Total Scans: {st.session_state.total_scans} · TF: {entry_tf} · Filter: {dir_filter}")
-
+st.caption(f"Last Scan: {st.session_state.last_scan} · Scan Time: {st.session_state.scan_time}s · TF: {entry_tf} · Filter: {dir_filter}")
 if show_debug and st.session_state.debug:
-    with st.expander("🔍 Debug - BUY vs SELL", expanded=False):
+    with st.expander("🔍 Debug", expanded=False):
         for d in st.session_state.debug: st.write(d)
-
 sigs=st.session_state.signals
 if sigs:
     buy_n=len([x for x in sigs if x["direction"]=="BUY"]); sell_n=len([x for x in sigs if x["direction"]=="SELL"])
     st.success(f"🔥 Pure: BUY {buy_n} টা 🟢 | SELL {sell_n} টা 🔴")
 else:
     if st.session_state.all_coins:
-        st.warning("⚠️ Pure Signal আসেনি - মার্কেটে Pure Setup নেই। নিচে All Coins দেখো, Top-এ যেটা 7+/10 আছে সেটা Watch করো।")
-
+        st.warning("⚠️ Pure Signal আসেনি - মার্কেটে Pure Setup নেই। নিচে All দেখো।")
 if st.session_state.all_coins:
     st.subheader(f"📋 All Signals Ranking - {len(st.session_state.all_coins)} টা")
     table=pd.DataFrame([{
@@ -323,7 +298,7 @@ if st.session_state.all_coins:
     st.dataframe(table, use_container_width=True, hide_index=True)
     st.divider()
     show_list = st.session_state.all_coins[:12] if show_all else sigs
-    st.subheader("📋 Detail - Top 12 - Candle Close দেখে BUY/SELL করো")
+    st.subheader("📋 Detail - Top 12")
     for i,s in enumerate(show_list):
         is_buy = s["direction"]=="BUY"
         btn_label = f"🟢 BUY {s['symbol']}" if is_buy else f"🔴 SELL {s['symbol']} (Short)"
@@ -334,15 +309,13 @@ if st.session_state.all_coins:
             st.write(f"**HTF:** {s['htf']} · **Pattern:** {s['pattern']} · **Retest:** {'✅' if s['retest'] else '❌'} · **Funding:** {s['funding']*100:.3f}% · **Zone:** {s['pd']}")
             st.write(f"**✅ Passed {s['passed']}/10:** {', '.join(s['reasons']) if s['reasons'] else 'নেই'}")
             st.write(f"**❌ Missing:** {', '.join(s.get('missing',[])) if s.get('missing') else 'নেই'}")
-            if not is_buy:
-                st.info("ℹ️ SELL = Short। Paper-এ চলবে। Real Spot-এ Short হয় না, Futures লাগবে।")
-            if not s["pure"]:
-                st.warning("⚠️ এটা Pure না - Trade করলে Risk বেশি। Pure হলে Trade করো, না হলে Watch করো।")
-            st.warning("⚠️ RULE: Candle Close হওয়ার পর Trade করবা। Candle চলাকালীন না।")
-            confirm=st.checkbox(f"আমি Confirm করছি - {s['direction']} {s['symbol']}", key=f"confirm_{i}_{s['symbol']}_{s['direction']}")
+            if not is_buy: st.info("ℹ️ SELL = Short। Paper-এ চলবে। Real Spot-এ Short হয় না।")
+            if not s["pure"]: st.warning("⚠️ এটা Pure না - Trade করলে Risk বেশি।")
+            st.warning("⚠️ RULE: Candle Close হওয়ার পর Trade করবা।")
+            confirm=st.checkbox(f"Confirm {s['direction']} {s['symbol']}", key=f"confirm_{i}_{s['symbol']}_{s['direction']}")
             if st.button(btn_label, key=f"trade_{i}_{s['symbol']}_{s['direction']}", type="primary", use_container_width=True, disabled=not confirm or BLOCKED):
                 pos, msg = execute_trade(s)
-                if pos: st.success(f"✅ {msg} - Entry {pos['entry']:.6g} · Qty {pos['qty']:.4f} · SL {pos['sl']:.6g} · TP1 {pos['tp1']:.6g} · TP2 {pos['tp2']:.6g}")
+                if pos: st.success(f"✅ {msg}")
                 else: st.error(msg)
                 st.rerun()
             df=s.get("df")
@@ -356,12 +329,8 @@ if st.session_state.all_coins:
                 fig.update_layout(height=320, xaxis_rangeslider_visible=False, margin=dict(l=0,r=0,t=10,b=0))
                 st.plotly_chart(fig, use_container_width=True)
 else:
-    st.info("SCAN BUY + SELL চাপো। এবার List খালি থাকবে না।")
-
-# ---------- TRADE JOURNAL ----------
+    st.info("SCAN BUY + SELL চাপো।")
 if st.session_state.trade_log:
     st.subheader("📓 Trade Journal - Today")
     st.dataframe(pd.DataFrame(st.session_state.trade_log), use_container_width=True, hide_index=True)
-    st.caption(f"Today Win Rate: {win_rate:.0f}% · Total Trades Today: {total_trades}")
-
-st.caption("⚠️ Final v9 - Binance Vision | BUY+SELL | Semi-Auto | 1% Risk Only | Candle Close দেখে Trade করো | No Trade = Also Trade")
+st.caption("⚠️ Final v9.1 - Bybit Data | BUY+SELL | Semi-Auto | 1% Risk Only | Candle Close দেখে Trade করো")
