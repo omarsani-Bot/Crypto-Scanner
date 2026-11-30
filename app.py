@@ -1,8 +1,3 @@
-নিচের `app.py`-টি **Streamlit-ভিত্তিক লাইভ স্পট মার্কেট স্ক্যানার**। এটি সর্বোচ্চ ১০০টি USDT কয়েনের OHLCV ডেটা পরীক্ষা করে Price Action ও SMC-ভিত্তিক **BUY setup** দেখায়। এতে পেপার ট্রেড, টেলিগ্রাম বা বাড়তি সেটিংস নেই।
-
-> **গুরুত্বপূর্ণ:** BUY signal কোনো লাভের নিশ্চয়তা বা অর্ডার নয়। কোডটি অর্ডার পাঠায় না; লাইভ মার্কেট ডেটা থেকে সম্ভাব্য setup দেখায়।
-
-```python
 # app.py
 # Run: streamlit run app.py
 # Dependency: pip install streamlit ccxt pandas numpy
